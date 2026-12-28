@@ -1,12 +1,14 @@
 name: PW Cats 24/7 Arbitrage Scanner
 
 on:
+  # GitHub skips most of these runs (in practice one run in 3-8 hours), so this is only
+  # a fallback. The real 15-minute schedule is an external call, see README.md
   schedule:
     - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -17,9 +19,13 @@ concurrency:
 jobs:
   track-and-update:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # The branch, not the commit that queued the run: it has the latest alert cache
+          ref: ${{ github.ref_name }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -34,9 +40,10 @@ jobs:
 
       - name: Run Arbitrage Scanner
         env:
+          PYTHONUNBUFFERED: 1
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          WEBAPP_URL: ${{ secrets.WEBAPP_URL }}
+          WEBAPP_URL: ${{ secrets.WEBAPP_URL || 'https://xepomond.github.io/CatsDestroyer/' }}
           MIN_PROFIT_ALERT: 100000
           MIN_MARGIN_ALERT: 0
           MAX_WORKERS: 4
@@ -50,6 +57,17 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           path: './site'
+
+      # After the upload: this step resets site/data.json to the committed version
+      - name: Save alert cache
+        run: |
+          if git diff --quiet -- alert_cache.json; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add alert_cache.json
+          git commit -m "chore: update alert cache [skip ci]"
+          git checkout -- .
+          git pull --rebase && git push || echo "::warning::Alert cache was not saved, alerts may repeat"
 
       - name: Deploy to GitHub Pages
         id: deployment

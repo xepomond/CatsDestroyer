@@ -3,25 +3,34 @@
 
 """
 PW Cats Profit - Scanner & Arbitrage Tracker for dbase.pwclassic.net/cats
-Tracks price differences, finds arbitrage opportunities, updates WebApp data,
-and sends instant alerts to Telegram.
+
+Prices are read from the item pages (the real list of cats). The price-stats API
+drops "anomalous" prices, and those are often the best deals, so it is used only
+for the 24h median of bargain candidates.
 """
 
-import os
-import sys
-import json
-import time
 import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import html
+import json
+import math
+import os
+import re
+import statistics
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import requests
 from bs4 import BeautifulSoup
 
 # Fix Windows console encoding if needed
 if sys.platform == "win32":
     try:
-        sys.stdout.reconfigure(encoding='utf-8')
+        sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ITEMS_DB_PATH = os.path.join(BASE_DIR, "items_db.json")
 SITE_DIR = os.path.join(BASE_DIR, "site")
@@ -30,12 +39,21 @@ CACHE_FILE_PATH = os.path.join(BASE_DIR, "alert_cache.json")
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()  # e.g. https://username.github.io/pw-cats-profit/
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
 
-MIN_PROFIT_ALERT = int(os.getenv("MIN_PROFIT_ALERT", "30000"))  # Coins minimum profit to trigger alert
-MIN_MARGIN_ALERT = float(os.getenv("MIN_MARGIN_ALERT", "5.0"))  # Minimum % profit margin
+MIN_PROFIT_ALERT = int(os.getenv("MIN_PROFIT_ALERT", "100000"))  # Coins, minimum profit to trigger alert
+MIN_MARGIN_ALERT = float(os.getenv("MIN_MARGIN_ALERT", "0"))  # Minimum % profit margin to trigger alert
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "4"))
 SCAN_LIMIT = int(os.getenv("SCAN_LIMIT", "0"))  # 0 means scan all items
+
+MAX_ATTEMPTS = 4
+MIN_SCAN_SUCCESS = 0.8  # Below this share of scanned items the run fails and the site keeps its old data
+ALERT_TTL_HOURS = 48  # The same deal is not repeated within this time...
+ALERT_REPEAT_GROWTH = 1.5  # ...unless its profit grew at least this many times
+BARGAIN_MAX_RATIO = 0.7  # Bargain: price is at most 70% of the 24h median
+BARGAIN_MIN_LOTS = 4  # With fewer sellers the median means nothing
+BARGAIN_MIN_GAIN = 5000  # Coins, (median - price) * qty
+ANOMALY_RATIO = 1.5  # Buyer pays this many times more than the median seller asks
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -43,331 +61,451 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
+_local = threading.local()
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def item_url(item_id):
+    return f"https://dbase.pwclassic.net/cats/item/{item_id}?server=classic"
+
+
 def load_items():
-    if not os.path.exists(ITEMS_DB_PATH):
-        print(f"[!] {ITEMS_DB_PATH} not found!")
-        return []
     with open(ITEMS_DB_PATH, "r", encoding="utf-8-sig") as f:
         return json.load(f)
 
-def fetch_item_stats(item, session):
-    item_id = item["id"]
-    url = f"https://dbase.pwclassic.net/api/price-stats/item/{item_id}/history?days=1"
-    for attempt in range(4):
-        try:
-            r = session.get(url, headers=HEADERS, timeout=12)
-            if r.status_code == 200:
-                data = r.json()
-                latest = data.get("latest") or {}
-                
-                def to_float(val):
-                    try:
-                        return float(val) if val is not None else 0.0
-                    except (ValueError, TypeError):
-                        return 0.0
 
-                return {
-                    **item,
-                    "min_sell": latest.get("min_sell_price") or 0,
-                    "max_sell": latest.get("max_sell_price") or 0,
-                    "avg_sell": to_float(latest.get("avg_sell_price")),
-                    "median_sell": to_float(latest.get("median_sell_price")),
-                    "min_buy": latest.get("min_buy_price") or 0,
-                    "max_buy": latest.get("max_buy_price") or 0,
-                    "avg_buy": to_float(latest.get("avg_buy_price")),
-                    "median_buy": to_float(latest.get("median_buy_price")),
-                    "collected_at": latest.get("collected_at", "")
-                }
-            elif r.status_code == 429:
-                retry_after = int(r.headers.get("retry-after", "2"))
-                time.sleep(retry_after + 1)
-                continue
-            elif r.status_code in (404, 500):
-                return None
-        except Exception:
-            time.sleep(1)
-        time.sleep(0.15)
+# --- Fetching -----------------------------------------------------------------
+
+def http_get(url):
+    """GET with retries. Returns a 200 response or None."""
+    if not hasattr(_local, "session"):
+        _local.session = requests.Session()
+
+    error = ""
+    for attempt in range(MAX_ATTEMPTS):
+        delay = 1 + attempt * 2
+        try:
+            r = _local.session.get(url, headers=HEADERS, timeout=15)
+            if r.status_code == 200:
+                time.sleep(0.1)
+                return r
+            error = f"HTTP {r.status_code}"
+            if r.status_code == 404:
+                break
+            if r.status_code == 429:
+                retry_after = r.headers.get("retry-after", "")
+                delay = min(int(retry_after), 60) + 1 if retry_after.isdigit() else 5
+        except requests.RequestException as e:
+            error = type(e).__name__
+        if attempt < MAX_ATTEMPTS - 1:
+            time.sleep(delay)
+
+    print(f"[!] {url}: {error}")
     return None
 
-def fetch_cat_details(item_id, session):
+
+def parse_number(text):
+    digits = re.sub(r"\s", "", text)
+    return int(digits) if digits.isdecimal() else 0
+
+
+def parse_cats(page_html):
     """
-    Parses detailed cats table for specific item to find exact seller & buyer cats.
+    Returns (sellers, buyers), best price first. Raises ValueError if the page
+    does not look as expected: that is a failure, not "no cats".
     """
-    url = f"https://dbase.pwclassic.net/cats/item/{item_id}?server=classic"
-    sellers = []
-    buyers = []
-    try:
-        r = session.get(url, headers=HEADERS, timeout=15)
-        r.encoding = "utf-8"
-        if r.status_code != 200:
-            return sellers, buyers
+    table = BeautifulSoup(page_html, "html.parser").find("table", id="catsTable")
+    if not table or not table.find("tbody"):
+        raise ValueError("cats table not found")
+    titles = [th.get_text(strip=True) for th in table.find_all("th")]
+    if len(titles) < 7 or titles[3] != "Продажа" or titles[5] != "Покупка":
+        raise ValueError(f"unexpected table columns: {titles}")
 
-        soup = BeautifulSoup(r.text, "html.parser")
-        table = soup.find("table", id="catsTable")
-        if not table:
-            return sellers, buyers
+    sellers, buyers = [], []
+    for row in table.find("tbody").find_all("tr"):
+        cols = row.find_all("td")
+        if len(cols) < 7:
+            continue
 
-        tbody = table.find("tbody")
-        if not tbody:
-            return sellers, buyers
+        shop_a = cols[1].find("a")
+        shop_span = cols[1].find("span", attrs={"data-clipboard-text": True})
+        cat_id = re.search(r"/cats/cat/(\d+)", shop_a.get("href", "")) if shop_a else None
+        cat = {
+            "cat_id": int(cat_id.group(1)) if cat_id else None,
+            "nick": cols[0].get_text(strip=True),
+            "shop": shop_a.get_text(strip=True) if shop_a else "",
+            "coords": shop_span["data-clipboard-text"].strip() if shop_span else "",
+        }
+        for side, col in ((sellers, 3), (buyers, 5)):
+            price = parse_number(cols[col].get_text())
+            qty = parse_number(cols[col + 1].get_text())
+            if price > 0 and qty > 0:
+                side.append({**cat, "price": price, "qty": qty})
 
-        for row in tbody.find_all("tr"):
-            cols = row.find_all("td")
-            if len(cols) < 7:
-                continue
-
-            nick = cols[0].get_text(strip=True)
-            shop_a = cols[1].find("a")
-            shop_name = shop_a.get_text(strip=True) if shop_a else ""
-            shop_span = cols[1].find("span", attrs={"data-clipboard-text": True})
-            coords = shop_span["data-clipboard-text"].strip() if shop_span else ""
-
-            def clean_num(td):
-                txt = td.get_text(strip=True).replace(" ", "").replace("\xa0", "")
-                return int(txt) if txt.isdigit() else 0
-
-            sell_price = clean_num(cols[3])
-            sell_qty = clean_num(cols[4])
-            buy_price = clean_num(cols[5])
-            buy_qty = clean_num(cols[6])
-
-            if sell_price > 0 and sell_qty > 0:
-                sellers.append({
-                    "nick": nick,
-                    "shop": shop_name,
-                    "coords": coords,
-                    "price": sell_price,
-                    "qty": sell_qty
-                })
-
-            if buy_price > 0 and buy_qty > 0:
-                buyers.append({
-                    "nick": nick,
-                    "shop": shop_name,
-                    "coords": coords,
-                    "price": buy_price,
-                    "qty": buy_qty
-                })
-
-        sellers.sort(key=lambda x: x["price"])
-        buyers.sort(key=lambda x: x["price"], reverse=True)
-    except Exception as e:
-        print(f"[!] Error fetching cat details for item {item_id}: {e}")
-
+    sellers.sort(key=lambda x: x["price"])
+    buyers.sort(key=lambda x: x["price"], reverse=True)
     return sellers, buyers
 
-def load_alert_cache():
-    if os.path.exists(CACHE_FILE_PATH):
-        try:
-            with open(CACHE_FILE_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {}
-    return {}
 
-def save_alert_cache(cache):
+def scan_item(item):
+    """Returns the item with its cats, or None if it could not be read."""
+    r = http_get(item_url(item["id"]))
+    if r is None:
+        return None
+    r.encoding = "utf-8"
     try:
-        with open(CACHE_FILE_PATH, "w", encoding="utf-8") as f:
-            json.dump(cache, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"[!] Error saving alert cache: {e}")
+        sellers, buyers = parse_cats(r.text)
+    except ValueError as e:
+        print(f"[!] Item {item['id']}: {e}")
+        return None
+    return {**item, "sellers": sellers, "buyers": buyers}
+
+
+def fetch_median_24h(item_id):
+    """Median selling price over the last 24 hours, or None."""
+    r = http_get(f"https://dbase.pwclassic.net/api/price-stats/item/{item_id}/history?days=1")
+    if r is None:
+        return None
+    try:
+        values = [float(v) for v in r.json()["sell"]["median"] if v is not None]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return statistics.median(values) if values else None
+
+
+# --- Calculations -------------------------------------------------------------
+
+def distance(coords_a, coords_b):
+    """Distance in map units between two "x y" strings, or None."""
+    a, b = (re.findall(r"\d+", c) for c in (coords_a, coords_b))
+    if len(a) != 2 or len(b) != 2:
+        return None
+    return round(math.dist([int(v) for v in a], [int(v) for v in b]))
+
+
+def find_arbitrage(sellers, buyers):
+    """
+    Matches the cheapest sellers with the most generous buyers for as long as each
+    unit still brings profit. Lists must be sorted best price first.
+    Returns None if there is no profit.
+    """
+    if not sellers or not buyers or sellers[0]["price"] >= buyers[0]["price"]:
+        return None
+
+    sell_take = [0] * len(sellers)
+    buy_take = [0] * len(buyers)
+    i = j = 0
+    while i < len(sellers) and j < len(buyers) and sellers[i]["price"] < buyers[j]["price"]:
+        qty = min(sellers[i]["qty"] - sell_take[i], buyers[j]["qty"] - buy_take[j])
+        sell_take[i] += qty
+        buy_take[j] += qty
+        if sell_take[i] == sellers[i]["qty"]:
+            i += 1
+        if buy_take[j] == buyers[j]["qty"]:
+            j += 1
+
+    used_sellers = [{**c, "take": t} for c, t in zip(sellers, sell_take) if t]
+    used_buyers = [{**c, "take": t} for c, t in zip(buyers, buy_take) if t]
+    capital = sum(c["price"] * c["take"] for c in used_sellers)
+    total_profit = sum(c["price"] * c["take"] for c in used_buyers) - capital
+
+    best_seller, best_buyer = used_sellers[0], used_buyers[0]
+    unit_profit = best_buyer["price"] - best_seller["price"]
+    pair_qty = min(best_seller["qty"], best_buyer["qty"])
+    median_ask = statistics.median(c["price"] for c in sellers)
+    return {
+        "sellers": used_sellers,
+        "buyers": used_buyers,
+        "executable_qty": sum(sell_take),
+        "capital": capital,
+        "total_profit": total_profit,
+        "margin_pct": round(total_profit / capital * 100, 1),
+        # The simplest route: one seller, one buyer
+        "profit_per_unit": unit_profit,
+        "pair_qty": pair_qty,
+        "pair_profit": unit_profit * pair_qty,
+        "distance": distance(best_seller["coords"], best_buyer["coords"]),
+        "is_anomaly": best_buyer["price"] >= median_ask * ANOMALY_RATIO,
+    }
+
+
+def find_same_cat(sellers, buyers):
+    """
+    Best deal inside a single cat: it sells the item cheaper than it buys it, so the
+    profit is made on the spot. Returns None if there is no such cat.
+    """
+    deals = []
+    for cat_id in {c["cat_id"] for c in sellers if c["cat_id"]}:
+        deal = find_arbitrage(
+            [c for c in sellers if c["cat_id"] == cat_id],
+            [c for c in buyers if c["cat_id"] == cat_id],
+        )
+        if deal:
+            deals.append(deal)
+    if not deals:
+        return None
+    best = max(deals, key=lambda d: d["total_profit"])
+    return {
+        "seller": best["sellers"][0],
+        "buyer": best["buyers"][0],
+        **{k: best[k] for k in ("executable_qty", "capital", "total_profit", "margin_pct")},
+    }
+
+
+def find_bargain(item, median_24h):
+    """Cheapest lot that costs far below the 24h median, or None."""
+    if not median_24h or len(item["sellers"]) < BARGAIN_MIN_LOTS:
+        return None
+    best = item["sellers"][0]
+    gain = median_24h - best["price"]
+    if best["price"] > median_24h * BARGAIN_MAX_RATIO or gain * best["qty"] < BARGAIN_MIN_GAIN:
+        return None
+    return {
+        "id": item["id"],
+        "name": item["name"],
+        "category": item["category"],
+        "icon": item["icon"],
+        "seller": best,
+        "min_sell": best["price"],
+        "median_sell": median_24h,
+        "next_sell": item["sellers"][1]["price"],
+        "max_buy": item["buyers"][0]["price"] if item["buyers"] else 0,
+        "lots": len(item["sellers"]),
+        "discount_pct": round(gain / median_24h * 100, 1),
+        "diff_from_median": int(gain),
+    }
+
+
+# --- Telegram -----------------------------------------------------------------
+
+def load_alert_cache():
+    try:
+        with open(CACHE_FILE_PATH, "r", encoding="utf-8") as f:
+            alerts = json.load(f).get("alerts", {})
+    except (OSError, ValueError, AttributeError):
+        return {}
+    oldest = (utc_now() - datetime.timedelta(hours=ALERT_TTL_HOURS)).isoformat()
+    return {k: v for k, v in alerts.items() if v["at"] > oldest}
+
+
+def save_alert_cache(alerts):
+    # The month makes the file change (and get committed) at least monthly: GitHub turns
+    # the schedule off after 60 days without commits.
+    with open(CACHE_FILE_PATH, "w", encoding="utf-8") as f:
+        json.dump({"month": utc_now().strftime("%Y-%m"), "alerts": alerts}, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+
+
+def alert_key(deal):
+    return f"{deal['id']}|{deal['sellers'][0]['nick']}|{deal['buyers'][0]['nick']}"
+
+
+def is_new(key, profit, alerts):
+    last = alerts.get(key)
+    return last is None or profit >= last["profit"] * ALERT_REPEAT_GROWTH
+
+
+def collect_alerts(deals, alerts):
+    """Returns [(cache key, profit, message)] for everything worth sending now."""
+    pending = []
+    for deal in deals:
+        same = deal["same_cat"]
+        if same:  # Any profit counts: no walking and no second cat involved
+            key = f"same|{deal['id']}|{same['seller']['cat_id']}"
+            if is_new(key, same["total_profit"], alerts):
+                pending.append((key, same["total_profit"], format_same_cat_alert(deal)))
+            if same["total_profit"] == deal["total_profit"]:
+                continue  # Other cats add nothing, one message is enough
+
+        key, profit = alert_key(deal), deal["total_profit"]
+        if profit >= MIN_PROFIT_ALERT and deal["margin_pct"] >= MIN_MARGIN_ALERT and is_new(key, profit, alerts):
+            pending.append((key, profit, format_alert(deal)))
+    return pending
+
+
+def format_coins(val):
+    return f"{val:,}".replace(",", " ")
+
+
+def format_cats(cats, limit=5):
+    lines = [
+        f"• <b>{format_coins(c['price'])}</b> × {format_coins(c['take'])} шт. — "
+        f"«{html.escape(c['shop'])}» ({html.escape(c['nick'])}) <code>{html.escape(c['coords'])}</code>"
+        for c in cats[:limit]
+    ]
+    if len(cats) > limit:
+        lines.append(f"• …и ещё котов: {len(cats) - limit}")
+    return "\n".join(lines)
+
+
+def format_alert(deal):
+    warning = "⚠️ <b>Аномальная цена скупки</b>, проверьте кота перед закупкой\n" if deal["is_anomaly"] else ""
+    dist = f"📍 Между лучшими котами: {deal['distance']} ед.\n" if deal["distance"] is not None else ""
+    return (
+        f"🚨 <b>АРБИТРАЖ PW CLASSIC!</b>\n"
+        f"📦 <b>{html.escape(deal['name'])}</b> ({html.escape(deal['category'])})\n"
+        f"{warning}\n"
+        f"🟢 <b>КУПИТЬ:</b>\n{format_cats(deal['sellers'])}\n\n"
+        f"🔴 <b>СДАТЬ:</b>\n{format_cats(deal['buyers'])}\n\n"
+        f"💵 <b>Прибыль: +{format_coins(deal['total_profit'])}</b> (+{deal['margin_pct']}%)\n"
+        f"💰 Вложить: {format_coins(deal['capital'])} за {format_coins(deal['executable_qty'])} шт.\n"
+        f"{dist}"
+        f"🔗 <a href=\"{html.escape(deal['url'])}\">Открыть в dbase</a>"
+    )
+
+
+def format_same_cat_alert(deal):
+    same = deal["same_cat"]
+    seller, buyer = same["seller"], same["buyer"]
+    return (
+        f"🐱 <b>ПРОФИТ В ОДНОМ КОТЕ!</b>\n"
+        f"📦 <b>{html.escape(deal['name'])}</b> ({html.escape(deal['category'])})\n\n"
+        f"«{html.escape(seller['shop'])}» ({html.escape(seller['nick'])})\n"
+        f"📍 <code>{html.escape(seller['coords'])}</code>\n\n"
+        f"🟢 Продаёт за <b>{format_coins(seller['price'])}</b>, в наличии {format_coins(seller['qty'])} шт.\n"
+        f"🔴 Скупает за <b>{format_coins(buyer['price'])}</b>, нужно {format_coins(buyer['qty'])} шт.\n\n"
+        f"💵 <b>Прибыль: +{format_coins(same['total_profit'])}</b> (+{same['margin_pct']}%)\n"
+        f"💰 Вложить: {format_coins(same['capital'])} за {format_coins(same['executable_qty'])} шт.\n"
+        f"🔗 <a href=\"{html.escape(deal['url'])}\">Открыть в dbase</a>"
+    )
+
 
 def send_telegram_message(text, webapp_url=None):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("[i] Telegram token or chat ID not set. Skipping message.")
-        return False
-
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text,
         "parse_mode": "HTML",
-        "disable_web_page_preview": True
+        "disable_web_page_preview": True,
     }
-
-    if webapp_url:
-        payload["reply_markup"] = {
-            "inline_keyboard": [
-                [
-                    {"text": "📊 Открыть Web-панель", "web_app": {"url": webapp_url}}
-                ]
-            ]
-        }
-
-    try:
-        res = requests.post(url, json=payload, timeout=10)
+    button = "web_app"
+    for _ in range(3):
+        if webapp_url:
+            target = {"url": webapp_url} if button == "web_app" else webapp_url
+            payload["reply_markup"] = {"inline_keyboard": [[{"text": "📊 Открыть Web-панель", button: target}]]}
+        try:
+            res = requests.post(url, json=payload, timeout=10)
+        except requests.RequestException as e:
+            # The exception text contains the URL, and the URL contains the token
+            print(f"[!] Telegram request failed: {type(e).__name__}")
+            return False
         if res.status_code == 200:
-            print("[+] Telegram message sent successfully.")
             return True
-        else:
-            print(f"[!] Telegram API error {res.status_code}: {res.text}")
-    except Exception as e:
-        print(f"[!] Telegram request failed: {e}")
+        if res.status_code == 429:
+            try:
+                delay = res.json()["parameters"]["retry_after"]
+            except (ValueError, KeyError, TypeError):
+                delay = 5
+            time.sleep(min(delay, 60) + 1)
+            continue
+        if "BUTTON_TYPE_INVALID" in res.text and button == "web_app":
+            button = "url"  # web_app buttons work only in private chats
+            continue
+        print(f"[!] Telegram API error {res.status_code}: {res.text}")
+        return False
     return False
 
-def format_coins(val):
-    return f"{val:,}".replace(",", " ")
+
+def send_alerts(deals):
+    alerts = load_alert_cache()
+    pending = collect_alerts(deals, alerts)
+    print(f"[*] Alerts to send: {len(pending)}")
+    sent = 0
+    if pending and not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        print("[i] Telegram token or chat ID not set. Skipping messages.")
+        pending = []
+    try:
+        for key, profit, text in pending:
+            if send_telegram_message(text, WEBAPP_URL):
+                alerts[key] = {"at": utc_now().isoformat(), "profit": profit}
+                sent += 1
+            time.sleep(1)  # Telegram rate limit safety
+    finally:
+        save_alert_cache(alerts)
+    return sent
+
+
+# --- Main ---------------------------------------------------------------------
+
+def build_data(scanned, failed_count, medians):
+    arbitrage, bargains, all_items = [], [], []
+    for item in scanned:
+        base = {k: item[k] for k in ("id", "name", "category", "icon")}
+        sellers, buyers = item["sellers"], item["buyers"]
+
+        deal = find_arbitrage(sellers, buyers)
+        if deal:
+            arbitrage.append({
+                **base, **deal, "same_cat": find_same_cat(sellers, buyers), "url": item_url(item["id"]),
+            })
+
+        bargain = find_bargain(item, medians.get(item["id"]))
+        if bargain:
+            bargains.append(bargain)
+
+        if sellers or buyers:
+            all_items.append({
+                **base,
+                "min_sell": sellers[0]["price"] if sellers else 0,
+                "max_buy": buyers[0]["price"] if buyers else 0,
+                "median_sell": statistics.median(c["price"] for c in sellers) if sellers else 0,
+            })
+
+    arbitrage.sort(key=lambda x: x["total_profit"], reverse=True)
+    # The next cheapest seller caps the resale price, so lots with a real gap go first
+    bargains.sort(key=lambda x: (x["next_sell"] - x["min_sell"], x["diff_from_median"]), reverse=True)
+    return {
+        "updated_at": utc_now().isoformat(),
+        "stats": {
+            "total_items_scanned": len(scanned),
+            "failed_items": failed_count,
+            "arbitrage_count": len(arbitrage),
+            "same_cat_count": sum(1 for d in arbitrage if d["same_cat"]),
+            "bargains_count": len(bargains),
+        },
+        "arbitrage": arbitrage,
+        "bargains": bargains,
+        "all_items": all_items,
+    }
+
 
 def main():
-    print(f"[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Starting PW Cats Profit Scanner...")
-    os.makedirs(SITE_DIR, exist_ok=True)
-
+    print(f"[{utc_now():%Y-%m-%d %H:%M:%S} UTC] Starting PW Cats Profit Scanner...")
     items = load_items()
-    if not items:
-        print("[!] No items to scan!")
-        return
-
     if SCAN_LIMIT > 0:
         items = items[:SCAN_LIMIT]
 
-    print(f"[*] Loaded {len(items)} items from database. Scanning API...")
-    
-    scanned_items = []
-    session = requests.Session()
-    
+    print(f"[*] Loaded {len(items)} items from database. Reading cats...")
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        future_to_item = {executor.submit(fetch_item_stats, it, session): it for it in items}
-        for future in as_completed(future_to_item):
-            res = future.result()
-            if res:
-                scanned_items.append(res)
+        scanned = [x for x in executor.map(scan_item, items) if x]
+        failed_count = len(items) - len(scanned)
+        print(f"[*] Scanned {len(scanned)} items, failed: {failed_count}")
 
-    print(f"[*] Successfully scanned {len(scanned_items)} items.")
+        if len(scanned) < len(items) * MIN_SCAN_SUCCESS or not any(x["sellers"] or x["buyers"] for x in scanned):
+            print("[!] Too little data, the site is left as is.")
+            sys.exit(1)
 
-    # 1. Detect Arbitrage (min_sell < max_buy)
-    arbitrage_candidates = []
-    bargain_deals = []
-
-    for item in scanned_items:
-        sell = item["min_sell"]
-        buy = item["max_buy"]
-        median_sell = item["median_sell"]
-
-        # Check pure arbitrage
-        if sell > 0 and buy > 0 and sell < buy:
-            diff = buy - sell
-            margin = (diff / sell) * 100.0
-            arbitrage_candidates.append({
-                **item,
-                "profit_per_unit": diff,
-                "margin_pct": round(margin, 1)
-            })
-
-        # Check bargain / dumping (selling >= 30% below 24h median price)
-        if sell > 0 and median_sell > 5000 and sell <= (median_sell * 0.7):
-            discount_pct = round(((median_sell - sell) / median_sell) * 100.0, 1)
-            bargain_deals.append({
-                **item,
-                "discount_pct": discount_pct,
-                "diff_from_median": int(median_sell - sell)
-            })
-
-    print(f"[*] Found {len(arbitrage_candidates)} potential arbitrage items. Fetching specific cats...")
-
-    # Fetch cats for arbitrage deals
-    active_arbitrage = []
-    for cand in arbitrage_candidates:
-        sellers, buyers = fetch_cat_details(cand["id"], session)
-        if sellers and buyers and sellers[0]["price"] < buyers[0]["price"]:
-            best_seller = sellers[0]
-            best_buyer = buyers[0]
-            profit_unit = best_buyer["price"] - best_seller["price"]
-            exec_qty = min(best_seller["qty"], best_buyer["qty"])
-            total_profit = profit_unit * exec_qty
-            margin = (profit_unit / best_seller["price"]) * 100.0
-
-            active_arbitrage.append({
-                "id": cand["id"],
-                "name": cand["name"],
-                "category": cand["category"],
-                "icon": cand["icon"],
-                "seller": best_seller,
-                "buyer": best_buyer,
-                "profit_per_unit": profit_unit,
-                "executable_qty": exec_qty,
-                "total_profit": total_profit,
-                "margin_pct": round(margin, 1),
-                "url": f"https://dbase.pwclassic.net/cats/item/{cand['id']}?server=classic"
-            })
-        time.sleep(0.1)
-
-    # Sort arbitrage by total profit descending
-    active_arbitrage.sort(key=lambda x: x["total_profit"], reverse=True)
-    bargain_deals.sort(key=lambda x: x["diff_from_median"], reverse=True)
-
-    print(f"[+] Active Arbitrage Deals: {len(active_arbitrage)}")
-    print(f"[+] Bargain Deals: {len(bargain_deals)}")
-
-    # 2. Telegram Alert Processing
-    alert_cache = load_alert_cache()
-    current_time_str = datetime.datetime.now().strftime("%H:%M")
-    new_alerts_sent = 0
-
-    for deal in active_arbitrage:
-        deal_id = f"{deal['id']}_{deal['seller']['price']}_{deal['buyer']['price']}"
-        # Skip if already alerted recently with same prices
-        last_alert_time = alert_cache.get(deal_id)
-        if last_alert_time:
-            continue
-
-        # Check thresholds
-        if deal["total_profit"] >= MIN_PROFIT_ALERT:
-            msg = (
-                f"🚨 <b>АРБИТРАЖ PW CLASSIC!</b>\n"
-                f"📦 <b>{deal['name']}</b> ({deal['category']})\n\n"
-                f"🟢 <b>КУПИТЬ ДЕШЕВО:</b>\n"
-                f"• Цена: <b>{format_coins(deal['seller']['price'])}</b> монет\n"
-                f"• Кот: <i>«{deal['seller']['shop']}»</i> ({deal['seller']['nick']})\n"
-                f"• Коорд: <code>{deal['seller']['coords']}</code> (нажмите чтобы скопировать)\n"
-                f"• В наличии: <b>{format_coins(deal['seller']['qty'])} шт.</b>\n\n"
-                f"🔴 <b>СДАТЬ КОТУ:</b>\n"
-                f"• Цена: <b>{format_coins(deal['buyer']['price'])}</b> монет\n"
-                f"• Кот: <i>«{deal['buyer']['shop']}»</i> ({deal['buyer']['nick']})\n"
-                f"• Коорд: <code>{deal['buyer']['coords']}</code>\n"
-                f"• Скупает: <b>{format_coins(deal['buyer']['qty'])} шт.</b>\n\n"
-                f"💰 <b>Профит с 1 шт:</b> +{format_coins(deal['profit_per_unit'])} (+{deal['margin_pct']}%)\n"
-                f"💵 <b>Суммарная прибыль:</b> <b>+{format_coins(deal['total_profit'])} монет</b>\n"
-                f"🔗 <a href=\"{deal['url']}\">Открыть в dbase</a>"
-            )
-            if send_telegram_message(msg, WEBAPP_URL):
-                alert_cache[deal_id] = datetime.datetime.now().isoformat()
-                new_alerts_sent += 1
-                time.sleep(1)  # Telegram rate limit safety
-
-    # Save cleaned cache (keep only entries from last 2 days)
-    two_days_ago = (datetime.datetime.now() - datetime.timedelta(days=2)).isoformat()
-    alert_cache = {k: v for k, v in alert_cache.items() if v > two_days_ago}
-    save_alert_cache(alert_cache)
-
-    # 3. Save Site Data JSON
-    output_data = {
-        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "stats": {
-            "total_items_scanned": len(scanned_items),
-            "arbitrage_count": len(active_arbitrage),
-            "bargains_count": len(bargain_deals)
-        },
-        "arbitrage": active_arbitrage,
-        "bargains": bargain_deals[:30],  # top 30 bargains
-        "all_items": [
-            {
-                "id": x["id"],
-                "name": x["name"],
-                "category": x["category"],
-                "icon": x["icon"],
-                "min_sell": x["min_sell"],
-                "max_buy": x["max_buy"],
-                "median_sell": x["median_sell"]
-            }
-            for x in scanned_items if (x["min_sell"] > 0 or x["max_buy"] > 0)
+        # Loose pre-filter by the current median, the final check uses the 24h one
+        candidates = [
+            x["id"] for x in scanned
+            if len(x["sellers"]) >= BARGAIN_MIN_LOTS
+            and x["sellers"][0]["price"] <= 0.85 * statistics.median(c["price"] for c in x["sellers"])
         ]
-    }
+        print(f"[*] Reading 24h medians for {len(candidates)} bargain candidates...")
+        medians = dict(zip(candidates, executor.map(fetch_median_24h, candidates)))
 
+    data = build_data(scanned, failed_count, medians)
+    os.makedirs(SITE_DIR, exist_ok=True)
     with open(DATA_JSON_PATH, "w", encoding="utf-8") as f:
-        json.dump(output_data, f, ensure_ascii=False, indent=2)
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    print(f"[+] Arbitrage deals: {len(data['arbitrage'])} "
+          f"(inside one cat: {data['stats']['same_cat_count']}), bargains: {len(data['bargains'])}")
 
-    print(f"[+] Saved updated dashboard data to {DATA_JSON_PATH}")
-    print(f"[+] Done! Alerts sent: {new_alerts_sent}")
+    print(f"[+] Done! Alerts sent: {send_alerts(data['arbitrage'])}")
+
 
 if __name__ == "__main__":
     main()
